@@ -160,3 +160,7 @@ Loop crossfades use a temporary file when the raw RGB overlap exceeds
 ## License
 
 MIT
+
+## Colour ramp compatibility
+
+The blackbody shader supports NumPy 1.26 and 2.x. It integrates 161 wavelengths from 380 to 780 nm, with half weights at the endpoints. The shader processes up to 128 temperatures at once. Use positive, finite temperatures. Values outside the representable range raise an error. The output is a normalized display colour for visual effects.
