@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from emberflow.presets import PRESETS, list_presets
-from emberflow.render import simulate_frames
+from emberflow.render import render_still
 
 BG = (12, 10, 10)
 INK = (244, 232, 214)
@@ -77,8 +77,7 @@ def proof_sheet(panel_w: int = 420, seed: int = 3, frame: int = 24) -> Image.Ima
         r, c = divmod(i, cols)
         x = side + c * (pw + gap_x)
         y = head_h + r * (ph + label_h + gap_y)
-        frames = list(simulate_frames(slug, pw, ph, seed, frame))
-        panel = Image.fromarray(frames[-1], "RGB")
+        panel = Image.fromarray(render_still(slug, pw, ph, seed, frame))
         _shadow(canvas, (x, y, x + pw, y + ph), blur=max(6, pw // 30), alpha=170)
         canvas.paste(panel, (x, y))
         d.rectangle([x - 1, y - 1, x + pw, y + ph], outline=(64, 46, 34))

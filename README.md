@@ -27,7 +27,7 @@ A CPU-only 2D buoyant fluid solver (semi-Lagrangian advection, pressure projecti
 
 ```bash
 pip install git+https://github.com/proofgauge/emberflow
-# FFmpeg is only needed for GIF and MP4 output
+# FFmpeg with libx264 is only needed for MP4 output
 ```
 
 ## Quickstart
@@ -60,7 +60,7 @@ emberflow render [-p PRESET] [-o OUTPUT] [options]
     --duration S          clip length in seconds (default 3)
     --fps N               frames per second (default 30)
     --width W --height H  output resolution (default 540x810)
-    --frame N             PNG only: frame after warm-up to save
+    --frame N             still image frame after warm-up, counting from 1
     --buoyancy F          override buoyancy
     --turbulence F        override curl-noise turbulence
     --wind F              override horizontal wind (+ right, - left)
@@ -80,12 +80,12 @@ emberflow presets
 ```python
 import numpy as np
 from PIL import Image
-from emberflow import list_presets, render_clip, simulate_frames
+from emberflow import list_presets, render_clip, render_still
 
 print(list_presets())
 
 # One still frame (RGB uint8 array)
-frame = list(simulate_frames("candle-flame", 540, 810, seed=3, frames=30))[-1]
+frame = render_still("candle-flame", 540, 810, seed=3, frame=30)
 Image.fromarray(frame).save("candle.png")
 
 # A looping clip with overridden wind and embers
@@ -96,6 +96,34 @@ frames = render_clip(
 ```
 
 `overrides` accepts `buoyancy`, `turbulence`, `wind`, `vorticity`, `cooling`, `embers`, `bloom`, `exposure` and `smoke_opacity`.
+
+## Checking exported media
+
+The original writer cropped the final row and column of odd-sized images and rounded every GIF delay separately. The following synthetic check used to give 64×48 and 900 ms. It now gives 65×49 and 1,000 ms with the final green row intact.
+
+```python
+import numpy as np
+from PIL import Image, ImageSequence
+from emberflow.media import write_clip
+
+def frames():
+    for i in range(30):
+        frame = np.zeros((49, 65, 3), np.uint8)
+        frame[:, :, 0] = 7 * i
+        frame[-1] = (0, 255, 0)
+        yield frame
+
+write_clip(frames(), "timing.gif", 30)
+with Image.open("timing.gif") as gif:
+    assert gif.size == (65, 49) and gif.n_frames == 30
+    assert gif.convert("RGB").getpixel((64, 48)) == (0, 255, 0)
+    assert sum(f.info["duration"] for f in ImageSequence.Iterator(gif)) == 1000
+```
+
+- Pass RGB uint8 arrays with a consistent height and width. A successful write replaces its destination. A cancelled producer, mismatched frame or failed encoder leaves the previous output intact.
+- GIF export uses Pillow and a shared palette sampled across the clip. It uses temporary lossless frames beside the output to limit memory. Frame boundaries round to the nearest centisecond. Some viewers stretch short frame delays. For MP4, FFmpeg receives streamed RGB and pads odd dimensions on the right and bottom for YUV 4:2:0.
+- A loop crossfades the end into the beginning. The sequence starts after the overlap, a cyclic shift from the original release. Only the overlap is buffered. Simulation updates are per frame, so changing fps can affect the appearance. These are procedural illustrations.
+- Run `python -m pytest -q tests/test_export.py` for decoder and failure cases. Install ffprobe alongside FFmpeg to verify MP4 geometry and duration independently.
 
 ## Studio
 

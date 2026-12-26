@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
 from emberflow import __version__
 from emberflow.media import IMAGE_EXTS, VIDEO_EXTS, save_image, write_clip
 from emberflow.presets import PRESETS, list_presets
-from emberflow.render import render_clip, simulate_frames
+from emberflow.render import render_clip, render_still
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--vorticity", type=float, default=None, help="override vorticity confinement")
     r.add_argument("--bloom", type=float, default=None, help="override bloom strength")
     r.add_argument("--exposure", type=float, default=None, help="override exposure")
-    r.add_argument("--frame", type=int, default=30, help="for PNG: which frame after warm-up to save")
+    r.add_argument("--frame", type=int, default=30, help="for PNG: 1-based frame after warm-up to save")
     r.add_argument("--loop", action="store_true", help="crossfade the clip ends into a seamless loop")
     r.add_argument("--quality", type=float, default=1.0, help="simulation resolution scale (0.5 = faster)")
 
@@ -67,12 +68,12 @@ def cmd_render(ns: argparse.Namespace) -> int:
         raise ValueError("width and height must be between 32 and 4096")
     ov = overrides_from_args(ns)
     if ext in IMAGE_EXTS:
-        frame = list(simulate_frames(ns.preset, ns.width, ns.height, ns.seed, max(1, ns.frame),
-                                     fps=ns.fps, overrides=ov, sim_scale=ns.quality))[-1]
+        frame = render_still(ns.preset, ns.width, ns.height, ns.seed, ns.frame,
+                             fps=ns.fps, overrides=ov, sim_scale=ns.quality)
         save_image(frame, out)
         print(f"wrote {out} ({ns.width}x{ns.height}, {ns.preset})")
         return 0
-    if ns.duration <= 0 or ns.fps <= 0:
+    if ns.duration <= 0 or ns.fps <= 0 or not math.isfinite(ns.duration * ns.fps):
         raise ValueError("duration and fps must be positive")
     n = max(1, int(round(ns.duration * ns.fps)))
     frames = render_clip(ns.preset, ns.width, ns.height, ns.seed, n, fps=ns.fps, overrides=ov,
@@ -118,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
 
             serve(ns.host, ns.port, open_browser=not ns.no_browser)
             return 0
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 1

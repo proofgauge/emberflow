@@ -2,7 +2,7 @@
 
 from emberflow.fluid import FluidSim, SimParams
 from emberflow.presets import PRESETS, EmberParams, Preset, list_presets
-from emberflow.render import Renderer, render_clip, simulate_frames
+from emberflow.render import Renderer, render_clip, render_still, simulate_frames
 
 __version__ = "1.0.0"
 __all__ = [
@@ -14,6 +14,7 @@ __all__ = [
     "SimParams",
     "list_presets",
     "render_clip",
+    "render_still",
     "simulate_frames",
     "__version__",
 ]

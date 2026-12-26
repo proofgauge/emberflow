@@ -341,9 +341,11 @@ def test_studio_endpoints():
                                      headers={"Content-Type": "application/json"})
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(bad)
+        e.value.close()
         assert e.value.code == 400
-        with pytest.raises(urllib.error.HTTPError):
+        with pytest.raises(urllib.error.HTTPError) as missing:
             urllib.request.urlopen(base + "/missing")
+        missing.value.close()
     finally:
         httpd.shutdown()
         httpd.server_close()

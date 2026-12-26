@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import numpy as np
-from PIL import Image
-
 from emberflow import __version__
-from emberflow.media import write_clip
+from emberflow.media import save_image, write_clip
 from emberflow.presets import PRESETS, list_presets
-from emberflow.render import render_clip, simulate_frames
+from emberflow.render import render_clip, render_still
 
 MAX_BODY = 64 * 1024
 _render_lock = threading.Lock()
@@ -55,7 +53,7 @@ def preview_gif(req: dict) -> bytes:
     h = max(64, min(int(req.get("height", 360)), 720))
     n = max(6, min(int(req.get("frames", 36)), 90))
     with _render_lock:
-        frames = list(render_clip(preset, w, h, seed, n, 24, ov, sim_scale=0.7, loop=True))
+        frames = render_clip(preset, w, h, seed, n, 24, ov, sim_scale=0.7, loop=True)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "preview.gif"
             write_clip(frames, path, 24)
@@ -71,11 +69,13 @@ def export_bytes(req: dict) -> tuple[bytes, str, str]:
     h = max(64, min(int(req.get("height", 810)), 1920))
     fps = max(1, min(int(req.get("fps", 30)), 60))
     duration = float(req.get("duration", 3.0))
+    if not math.isfinite(duration) or not 0 < duration <= 12:
+        raise ValueError("duration must be positive and at most 12 seconds")
     with _render_lock, tempfile.TemporaryDirectory() as td:
         path = Path(td) / f"emberflow.{fmt}"
         if fmt == "png":
-            frame = list(simulate_frames(preset, w, h, seed, 30, fps=fps, overrides=ov))[-1]
-            Image.fromarray(np.asarray(frame), "RGB").save(path, "PNG")
+            frame = render_still(preset, w, h, seed, 30, fps=fps, overrides=ov)
+            save_image(frame, path)
             return path.read_bytes(), "image/png", f"emberflow-{preset}.png"
         n = max(2, min(int(round(duration * fps)), fps * 12))
         frames = render_clip(preset, w, h, seed, n, fps, ov, loop=bool(req.get("loop", fmt == "gif")))
@@ -102,9 +102,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if n > MAX_BODY:
+        if not 0 <= n <= MAX_BODY:
             raise ValueError("request too large")
-        return json.loads(self.rfile.read(n) or b"{}")
+        data = json.loads(self.rfile.read(n) or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
@@ -124,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
             else:
                 self._send(404, b"not found", "text/plain")
-        except (ValueError, KeyError, TypeError, RuntimeError, json.JSONDecodeError) as exc:
+        except (ValueError, KeyError, TypeError, RuntimeError, OverflowError) as exc:
             self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json")
 
 
@@ -213,7 +216,7 @@ INDEX_HTML = r'''<!doctype html>
   </section>
 </main>
 <script>
-let presets = [], current = "campfire-hearth", busy = false;
+let presets = [], current = "campfire-hearth", busy = false, queued = false;
 const el = (id) => document.getElementById(id);
 function vals() {
   const [w, h] = el("size").value.split("x").map(Number);
@@ -242,17 +245,24 @@ function selectPreset(slug) {
   preview();
 }
 async function preview() {
-  if (busy) return;
+  if (busy) { queued = true; return; }
   busy = true;
   el("status").textContent = "Simulating…";
   try {
-    const body = vals(); body.width = 240; body.height = 360;
+    const body = vals();
+    body.width = Math.round(360 * body.width / body.height); body.height = 360;
     const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
     if (!res.ok) { el("status").textContent = "Preview failed"; return; }
     const blob = await res.blob();
+    if (queued) return;
+    const prior = el("view").src;
     el("view").src = URL.createObjectURL(blob);
+    if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
     el("status").textContent = current + " · looping preview";
-  } finally { busy = false; }
+  } finally {
+    busy = false;
+    if (queued) { queued = false; preview(); }
+  }
 }
 async function exportFmt(fmt) {
   el("status").textContent = "Exporting " + fmt.toUpperCase() + "…";
@@ -262,8 +272,9 @@ async function exportFmt(fmt) {
   const blob = await res.blob();
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "emberflow-" + current + "." + fmt;
+  a.download = "emberflow-" + body.preset + "." + fmt;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   el("status").textContent = "Saved " + a.download;
 }
 async function boot() {
@@ -279,12 +290,13 @@ async function boot() {
     box.append(b);
   });
   ["buoyancy","turbulence","wind","embers"].forEach(id => el(id).oninput = syncLabels);
+  el("size").onchange = preview;
   el("preview").onclick = preview;
   document.querySelectorAll("[data-fmt]").forEach(b => b.onclick = () => exportFmt(b.dataset.fmt));
   selectPreset(current);
 }
 boot();
-<\/script>
+</script>
 </body>
 </html>
 '''
