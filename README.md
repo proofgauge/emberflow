@@ -129,6 +129,25 @@ with Image.open("timing.gif") as gif:
 
 `emberflow studio` serves a local dark-mode web UI at `http://127.0.0.1:8765/` (standard-library `http.server`, nothing leaves your machine). Pick one of the six presets, move the buoyancy, turbulence, wind and ember sliders, set a seed, and render a looping live preview. Export the result as PNG, GIF or MP4 at 360x540 up to 1080x1920.
 
+### Choosing an exact still
+
+Choose a **PNG source frame** in Studio (1–720, default 30). **Preview exact PNG**
+renders that one-based frame after warm-up at export resolution. **Export PNG**
+reuses the same bytes until a setting changes. **Draft loop** shows a
+lower-resolution crossfaded animation at 24 fps. Its frame numbers differ
+from those of the original simulation.
+
+```sh
+emberflow render -p candle-flame --width 65 --height 99 --frame 7 --quality 0.35 -o flame.png
+python -m pytest -q tests/test_still_seek.py
+```
+
+For stills the fluid and sparks advance through every step, while expensive
+drawing and shading run once. `simulate_frames(..., frames=12, start=8)`
+returns source frames 9–12. The offset is zero-based in Python.
+Loop crossfades use a temporary file when the raw RGB overlap exceeds
+32 MiB. Leave space for that overlap plus any staged GIF frames.
+
 ## How it works
 
 1. **Fuel injection.** Each preset injects fuel, heat and upward velocity from a shaped source (wick, log bed, torch head, incense tip).

@@ -74,7 +74,10 @@ def export_bytes(req: dict) -> tuple[bytes, str, str]:
     with _render_lock, tempfile.TemporaryDirectory() as td:
         path = Path(td) / f"emberflow.{fmt}"
         if fmt == "png":
-            frame = render_still(preset, w, h, seed, 30, fps=fps, overrides=ov)
+            index = req.get("frame", 30)
+            if type(index) is not int or not 1 <= index <= 720:
+                raise ValueError("PNG frame must be an integer between 1 and 720")
+            frame = render_still(preset, w, h, seed, index, fps=fps, overrides=ov)
             save_image(frame, path)
             return path.read_bytes(), "image/png", f"emberflow-{preset}.png"
         n = max(2, min(int(round(duration * fps)), fps * 12))
@@ -171,7 +174,7 @@ INDEX_HTML = r'''<!doctype html>
   .preset small { display:block; color:var(--muted); margin-top:2px; }
   .preset.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
   .stage { display:flex; flex-direction:column; align-items:center; gap:14px; }
-  .stage img { max-height: 72vh; border-radius: 14px; border:1px solid var(--line); background:#000; min-width:240px; min-height:200px; }
+  .stage img { max-width: 100%; max-height: 72vh; border-radius: 14px; border:1px solid var(--line); background:#000; min-width:240px; min-height:200px; }
   .actions { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
   button.act { background: var(--accent); color:#1a0e06; border:0; border-radius:999px; padding:10px 16px;
                font-weight:650; cursor:pointer; }
@@ -196,6 +199,8 @@ INDEX_HTML = r'''<!doctype html>
     <input type="range" id="wind" min="-4" max="4" step="0.05">
     <label>Embers <span id="ev"></span></label>
     <input type="range" id="embers" min="0" max="12" step="0.1">
+    <label for="pngFrame">PNG source frame (1–720)</label>
+    <input type="number" id="pngFrame" required value="30" min="1" max="720" step="1">
     <label>Export size</label>
     <select id="size">
       <option value="360x540">360 × 540</option>
@@ -208,7 +213,8 @@ INDEX_HTML = r'''<!doctype html>
     <img id="view" alt="preview">
     <div id="status">Pick a preset to render a looping preview.</div>
     <div class="actions">
-      <button class="act" id="preview">Render preview</button>
+      <button class="act" id="preview">Draft loop</button>
+      <button class="act ghost" id="stillPreview">Preview exact PNG</button>
       <button class="act ghost" data-fmt="png">Export PNG</button>
       <button class="act ghost" data-fmt="gif">Export GIF</button>
       <button class="act ghost" data-fmt="mp4">Export MP4</button>
@@ -224,7 +230,7 @@ function vals() {
     preset: current, seed: Number(el("seed").value),
     buoyancy: Number(el("buoyancy").value), turbulence: Number(el("turbulence").value),
     wind: Number(el("wind").value), embers: Number(el("embers").value),
-    width: w, height: h, duration: 3, fps: 30
+    width: w, height: h, duration: 3, fps: 30, frame: Number(el("pngFrame").value)
   };
 }
 function syncLabels() {
@@ -245,37 +251,69 @@ function selectPreset(slug) {
   preview();
 }
 async function preview() {
+  if (exporting) return;
   if (busy) { queued = true; return; }
   busy = true;
+  const version = ++previewVersion;
   el("status").textContent = "Simulating…";
   try {
     const body = vals();
     body.width = Math.round(360 * body.width / body.height); body.height = 360;
     const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-    if (!res.ok) { el("status").textContent = "Preview failed"; return; }
+    if (!res.ok) throw new Error((await res.json()).error || "Preview failed");
     const blob = await res.blob();
-    if (queued) return;
+    if (queued || exporting || version !== previewVersion) return;
     const prior = el("view").src;
     el("view").src = URL.createObjectURL(blob);
     if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
     el("status").textContent = current + " · looping preview";
+  } catch (error) {
+    if (version === previewVersion) el("status").textContent = "Preview failed. " + error.message;
   } finally {
     busy = false;
     if (queued) { queued = false; preview(); }
   }
 }
-async function exportFmt(fmt) {
-  el("status").textContent = "Exporting " + fmt.toUpperCase() + "…";
-  const body = vals(); body.format = fmt;
-  const res = await fetch("/api/export", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-  if (!res.ok) { el("status").textContent = "Export failed"; return; }
-  const blob = await res.blob();
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "emberflow-" + body.preset + "." + fmt;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  el("status").textContent = "Saved " + a.download;
+let exporting = false, lastPNG = null, previewVersion = 0;
+async function exportFmt(fmt, show = false) {
+  if (exporting) return;
+  const body = vals();
+  body.format = fmt;
+  if (fmt === "png" && !el("pngFrame").reportValidity()) return;
+  exporting = true;
+  previewVersion++;
+  queued = false;
+  const controls = document.querySelectorAll("button, input, select");
+  controls.forEach(node => node.disabled = true);
+  const key = JSON.stringify(body);
+  el("status").textContent = "Rendering " + fmt.toUpperCase() + "…";
+  try {
+    let blob = fmt === "png" && lastPNG?.key === key ? lastPNG.blob : null;
+    if (!blob) {
+      const res = await fetch("/api/export", {method:"POST", headers:{"Content-Type":"application/json"}, body:key});
+      if (!res.ok) throw new Error((await res.json()).error || "Render failed");
+      blob = await res.blob();
+      if (fmt === "png") lastPNG = {key, blob};
+    }
+    if (show) {
+      const prior = el("view").src;
+      el("view").src = URL.createObjectURL(blob);
+      if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
+      el("status").textContent = "Source frame " + body.frame + " · " + body.width + " × " + body.height;
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "emberflow-" + body.preset + "." + fmt;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    el("status").textContent = "Saved " + a.download;
+  } catch (error) {
+    el("status").textContent = "Export failed. " + error.message;
+  } finally {
+    exporting = false;
+    controls.forEach(node => node.disabled = false);
+  }
 }
 async function boot() {
   presets = await (await fetch("/api/presets")).json();
@@ -292,6 +330,7 @@ async function boot() {
   ["buoyancy","turbulence","wind","embers"].forEach(id => el(id).oninput = syncLabels);
   el("size").onchange = preview;
   el("preview").onclick = preview;
+  el("stillPreview").onclick = () => exportFmt("png", true);
   document.querySelectorAll("[data-fmt]").forEach(b => b.onclick = () => exportFmt(b.dataset.fmt));
   selectPreset(current);
 }
