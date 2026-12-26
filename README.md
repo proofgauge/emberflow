@@ -164,3 +164,18 @@ MIT
 ## Colour ramp compatibility
 
 The blackbody shader supports NumPy 1.26 and 2.x. It integrates 161 wavelengths from 380 to 780 nm, with half weights at the endpoints. The shader processes up to 128 temperatures at once. Use positive, finite temperatures. Values outside the representable range raise an error. The output is a normalized display colour for visual effects.
+
+### Check keyboard access and preview sizing
+
+The check verifies form labels and confirms that the preview and controls fit at eight window widths, including 320 px.
+
+Start Studio on the loopback interface. With Node.js, Playwright and its Chromium
+browser installed for testing, run this command in another terminal from the
+repository root, substituting the local URL printed by Studio.
+
+```sh
+node tests/check-studio.cjs http://127.0.0.1:8000/
+```
+
+Set `STUDIO_BROWSER` to `firefox` or `webkit` to run the same test with the
+corresponding installed Playwright browser.

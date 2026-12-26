@@ -164,7 +164,7 @@ INDEX_HTML = r'''<!doctype html>
   header span { color: var(--muted); }
   main { display:grid; grid-template-columns: 320px 1fr; gap:22px; padding: 12px 28px 32px; }
   .card { background: var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px; }
-  label { display:block; color: var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; margin: 14px 0 6px; }
+  label, #preset-title { display:block; color: var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; margin: 14px 0 6px; }
   select, input[type=number] { width:100%; background:#0e0b0a; color:var(--ink); border:1px solid var(--line);
          border-radius:10px; padding:9px 10px; }
   input[type=range] { width:100%; accent-color: var(--accent); }
@@ -181,27 +181,37 @@ INDEX_HTML = r'''<!doctype html>
   button.ghost { background: transparent; color: var(--ink); border:1px solid var(--line); }
   #status { color: var(--muted); min-height: 1.2em; }
   @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+
+:root { color-scheme: dark; }
+input:focus-visible, select:focus-visible, textarea:focus-visible,
+button:focus-visible, a:focus-visible {
+  outline: 3px solid #88dbff;
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+}
 </style>
 </head>
 <body>
 <header><h1>emberflow</h1><span>studio · fire &amp; smoke fluid simulator</span></header>
 <main>
   <section class="card">
-    <label>Preset</label>
-    <div class="presets" id="presets"></div>
-    <label>Seed</label>
+    <div id="preset-title">Preset</div>
+    <div class="presets" id="presets" role="group" aria-labelledby="preset-title"></div>
+    <label for="seed">Seed</label>
     <input type="number" id="seed" value="3">
-    <label>Buoyancy <span id="bv"></span></label>
+    <label for="buoyancy">Buoyancy <span id="bv"></span></label>
     <input type="range" id="buoyancy" min="0" max="2" step="0.01">
-    <label>Turbulence <span id="tv"></span></label>
+    <label for="turbulence">Turbulence <span id="tv"></span></label>
     <input type="range" id="turbulence" min="0" max="1.5" step="0.01">
-    <label>Wind <span id="wv"></span></label>
+    <label for="wind">Wind <span id="wv"></span></label>
     <input type="range" id="wind" min="-4" max="4" step="0.05">
-    <label>Embers <span id="ev"></span></label>
+    <label for="embers">Embers <span id="ev"></span></label>
     <input type="range" id="embers" min="0" max="12" step="0.1">
     <label for="pngFrame">PNG source frame (1–720)</label>
     <input type="number" id="pngFrame" required value="30" min="1" max="720" step="1">
-    <label>Export size</label>
+    <label for="size">Export size</label>
     <select id="size">
       <option value="360x540">360 × 540</option>
       <option value="540x810" selected>540 × 810</option>
