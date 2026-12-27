@@ -120,10 +120,24 @@ with Image.open("timing.gif") as gif:
     assert sum(f.info["duration"] for f in ImageSequence.Iterator(gif)) == 1000
 ```
 
-- Pass RGB uint8 arrays with a consistent height and width. A successful write replaces its destination. A cancelled producer, mismatched frame or failed encoder leaves the previous output intact.
+- Pass RGB uint8 arrays with a consistent height and width. A successful write replaces its destination. A cancelled producer, mismatched frame or failed encoder leaves the previous output intact. Output paths must name regular files. The writer rejects symlinks and checks the destination again before replacement. Stills are reopened for a size and format integrity check before saving over an existing file.
 - GIF export uses Pillow and a shared palette sampled across the clip. It uses temporary lossless frames beside the output to limit memory. Frame boundaries round to the nearest centisecond. Some viewers stretch short frame delays. For MP4, FFmpeg receives streamed RGB and pads odd dimensions on the right and bottom for YUV 4:2:0.
 - A loop crossfades the end into the beginning. The sequence starts after the overlap, a cyclic shift from the original release. Only the overlap is buffered. Simulation updates are per frame, so changing fps can affect the appearance. These are procedural illustrations.
 - Run `python -m pytest -q tests/test_export.py` for decoder and failure cases. Install ffprobe alongside FFmpeg to verify MP4 geometry and duration independently.
+
+### Check the playback length
+
+```sh
+emberflow render -p candle-flame --width 65 --height 97 --quality 0.35 --fps 4 --duration 0.25 -o one.gif
+python -m pytest -W error tests/test_studio_delivery.py
+```
+
+The CLI and Studio use `max(1, round(duration * fps))` frames. The GIF
+above contains one frame lasting 250 ms. For a video, the playback length
+is the frame count divided by the frame rate. GIF timing rounds to 10 ms
+ticks. The CLI prints the frame count, encoded size and playback duration.
+The Studio control test uses Node.js when available and runs locally with
+synthetic inputs.
 
 ## Studio
 
@@ -133,9 +147,23 @@ with Image.open("timing.gif") as gif:
 
 Choose a **PNG source frame** in Studio (1–720, default 30). **Preview exact PNG**
 renders that one-based frame after warm-up at export resolution. **Export PNG**
-reuses the same bytes until a setting changes. **Draft loop** shows a
-lower-resolution crossfaded animation at 24 fps. Its frame numbers differ
-from those of the original simulation.
+reuses the same bytes until a setting changes and displays the saved
+image. Editing the seed, frame or other controls clears the old preview.
+A delayed response for the previous settings cannot bring it back.
+
+**Draft loop** shows 36 frames at 24 fps for 1.5 seconds. Its lower
+resolution and crossfade make it useful for a quick look. The Studio
+buttons export three seconds at 30 fps. GIF export blends the ends, and
+MP4 keeps the original order. Use the exact PNG preview to check a
+specific source frame.
+
+For local Studio requests, use a nonnegative integer seed. A decimal
+string preserves large seeds such as `9007199254740993` in JavaScript.
+Supply whole pixel dimensions from 64 to 1920 and a whole frame rate from
+1 to 60 fps. Clip duration must be positive and at most 12 seconds.
+An explicit `loop` value must be a JSON boolean. Invalid settings raise
+an error before rendering. Draft requests retain the aspect ratio within
+480×720, with at least 64 pixels per side.
 
 ```sh
 emberflow render -p candle-flame --width 65 --height 99 --frame 7 --quality 0.35 -o flame.png
@@ -179,3 +207,18 @@ node tests/check-studio.cjs http://127.0.0.1:8000/
 
 Set `STUDIO_BROWSER` to `firefox` or `webkit` to run the same test with the
 corresponding installed Playwright browser.
+
+### Check the simulation on a CPU
+
+The solver now samples repeated lattice corners once on regular grids.
+Velocity components share the same interpolation weights. Temperature,
+smoke and fuel use weights from the updated velocity. Each pressure
+iteration reuses a padded array with replicated edges.
+
+The simulation grid depends on the preset. A smaller image reduces the
+raster work but the fluid still needs its warm-up steps. Check interpolation,
+noise and boundary values with the reference calculations in the tests.
+
+```sh
+python -m pytest -q tests/test_solver_grid.py
+```

@@ -53,18 +53,30 @@ class SimParams:
 
 
 def _sample(f: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    h, w = f.shape
+    return _sample_fields((f,), x, y)[0]
+
+
+def _sample_fields(fields: tuple[np.ndarray, ...], x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Share departure points and bilinear weights for fields on the same grid."""
+    h, w = fields[0].shape
     x = np.clip(x, 0.0, w - 1.001)
     y = np.clip(y, 0.0, h - 1.001)
-    x0 = x.astype(np.int32)
-    y0 = y.astype(np.int32)
+    x0 = x.astype(np.intp)
+    y0 = y.astype(np.intp)
     fx = (x - x0).astype(np.float32)
     fy = (y - y0).astype(np.float32)
-    x1 = x0 + 1
-    y1 = y0 + 1
-    a = f[y0, x0] * (1 - fx) + f[y0, x1] * fx
-    b = f[y1, x0] * (1 - fx) + f[y1, x1] * fx
-    return a * (1 - fy) + b * fy
+    # Gather adjacent corners by linear index, in the same interpolation order.
+    left = y0 * w + x0
+    right = left + 1
+    below_left, below_right = left + w, right + w
+    wx, wy = 1 - fx, 1 - fy
+    result = []
+    for f in fields:
+        flat = f.ravel()
+        a = flat[left] * wx + flat[right] * fx
+        b = flat[below_left] * wx + flat[below_right] * fx
+        result.append(a * wy + b * fy)
+    return tuple(result)
 
 
 def _checker(f: np.ndarray) -> np.ndarray:
@@ -156,9 +168,18 @@ class FluidSim:
         div[:, 1:-1] += 0.5 * (u[:, 2:] - u[:, :-2])
         div[1:-1, :] += 0.5 * (v[2:, :] - v[:-2, :])
         pr = np.zeros_like(u)
+        # Keep one snapshot with replicated edges for every Jacobi pass.
+        # Corners are never read by the five-point stencil.
+        pp = np.empty((pr.shape[0] + 2, pr.shape[1] + 2), dtype=pr.dtype)
         for _ in range(self.p.jacobi):
-            pp = np.pad(pr, 1, mode="edge")
-            pr = (pp[1:-1, :-2] + pp[1:-1, 2:] + pp[:-2, 1:-1] + pp[2:, 1:-1] - div) * 0.25
+            pp[1:-1, 1:-1] = pr
+            pp[1:-1, 0], pp[1:-1, -1] = pr[:, 0], pr[:, -1]
+            pp[0, 1:-1], pp[-1, 1:-1] = pr[0], pr[-1]
+            np.add(pp[1:-1, :-2], pp[1:-1, 2:], out=pr)
+            pr += pp[:-2, 1:-1]
+            pr += pp[2:, 1:-1]
+            pr -= div
+            pr *= 0.25
             pr[0, :] = 0.0  # open top: fixed pressure
         u[:, 1:-1] -= 0.5 * (pr[:, 2:] - pr[:, :-2])
         v[1:-1, :] -= 0.5 * (pr[2:, :] - pr[:-2, :])
@@ -217,8 +238,8 @@ class FluidSim:
         self.u *= k
         self.v *= k
 
-    def _advect(self, f: np.ndarray, ub: np.ndarray, vb: np.ndarray, dt: float) -> np.ndarray:
-        return _sample(f, self.xx - dt * ub, self.yy - dt * vb)
+    def _advect(self, *fields: np.ndarray, dt: float) -> tuple[np.ndarray, ...]:
+        return _sample_fields(fields, self.xx - dt * self.u, self.yy - dt * self.v)
 
     def step(self) -> None:
         p = self.p
@@ -243,13 +264,9 @@ class FluidSim:
                 self.u -= p.checker_damp * _checker(self.u)
                 self.v -= p.checker_damp * _checker(self.v)
 
-            ub, vb = self.u, self.v
-            self.u = self._advect(self.u, ub, vb, dt)
-            self.v = self._advect(self.v, ub, vb, dt)
-            ub2, vb2 = self.u.copy(), self.v.copy()
-            self.temp = self._advect(self.temp, ub2, vb2, dt)
-            self.smoke = self._advect(self.smoke, ub2, vb2, dt)
-            self.fuel = self._advect(self.fuel, ub2, vb2, dt)
+            # Both velocities use the old velocity. All scalars use the new one.
+            self.u, self.v = self._advect(self.u, self.v, dt=dt)
+            self.temp, self.smoke, self.fuel = self._advect(self.temp, self.smoke, self.fuel, dt=dt)
             self._project()
             self._boundaries()
 

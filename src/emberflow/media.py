@@ -28,10 +28,31 @@ def _target(path: str | Path, supported: set[str]) -> Path:
     p = Path(path)
     if p.suffix.lower() not in supported:
         raise ValueError(f"unsupported extension {p.suffix}")
-    if p.is_symlink() or (p.exists() and not p.is_file()):
+    # A missing directory can hide a final symlink in new/../link.png.
+    # Resolve the parent alone so a dangling link remains visible.
+    entry = p.parent.resolve() / p.name
+    if entry.is_symlink() or (entry.exists() and not entry.is_file()):
         raise ValueError("output must be a regular file")
-    p.parent.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _clip_target(path: str | Path, fps: float) -> Path:
+    p = _target(path, VIDEO_EXTS)
+    if (isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0
+            or (p.suffix.lower() == ".gif" and not 1 <= fps <= 100)):
+        raise ValueError("fps must be finite and positive, and 1 to 100 for GIF")
+    return p
+
+
+def clip_frame_count(duration: float, fps: float) -> int:
+    """Round the requested duration to whole frames, including one-frame clips."""
+    if duration <= 0 or fps <= 0 or not math.isfinite(duration * fps):
+        raise ValueError("duration and fps must be positive and finite")
+    return max(1, round(duration * fps))
+
+
+def _gif_ticks(count: int, fps: float) -> int:
+    return math.floor(100 * count / fps + 0.5)
 
 
 def _rgb(frame: np.ndarray) -> np.ndarray:
@@ -42,15 +63,24 @@ def _rgb(frame: np.ndarray) -> np.ndarray:
 
 
 def save_image(arr: np.ndarray, path: str | Path) -> None:
-    img = Image.fromarray(_rgb(arr))
     p = _target(path, IMAGE_EXTS)
+    img = Image.fromarray(_rgb(arr))
+    p.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=p.parent, prefix=".emberflow-") as tmp:
         staged = Path(tmp) / ("still" + p.suffix)
         if p.suffix.lower() in (".jpg", ".jpeg"):
             img.save(staged, quality=95, subsampling=0)
         else:
             img.save(staged)
-        staged.replace(p)
+        # Validate the staged file before replacing a previous good image.
+        try:
+            with Image.open(staged) as saved:
+                if saved.size != img.size:
+                    raise RuntimeError("encoder produced unexpected image dimensions")
+                saved.verify()
+        except (OSError, SyntaxError, EOFError) as exc:
+            raise OSError("could not verify the encoded image") from exc
+        staged.replace(_target(p, IMAGE_EXTS))
 
 
 class ClipWriter:
@@ -60,10 +90,9 @@ class ClipWriter:
         if not (isinstance(width, int) and isinstance(height, int)
                 and 0 < width <= 65535 and 0 < height <= 65535):
             raise ValueError("invalid clip dimensions")
-        self.path = _target(path, VIDEO_EXTS)
+        self.path = _clip_target(path, fps)
         self.gif = self.path.suffix.lower() == ".gif"
-        if not math.isfinite(fps) or fps <= 0 or (self.gif and not 1 <= fps <= 100):
-            raise ValueError("fps must be finite and positive, and 1 to 100 for GIF")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.w, self.h = width, height
         self.fps = fps
         self.count = 0
@@ -128,7 +157,7 @@ class ClipWriter:
                 if i == 0:
                     header, _ = GifImagePlugin.getheader(indexed, info={"loop": 0, "optimize": False})
                     out.writelines(header)
-                boundary = math.floor(100 * (i + 1) / self.fps + 0.5)
+                boundary = _gif_ticks(i + 1, self.fps)
                 delay = 10 * (boundary - ticks)
                 out.writelines(GifImagePlugin.getdata(indexed, duration=delay, disposal=1))
                 ticks = boundary
@@ -166,7 +195,7 @@ class ClipWriter:
                     raise self._failure()
             if not self.staged.is_file() or not self.staged.stat().st_size:
                 raise RuntimeError("encoder produced no output")
-            self.staged.replace(self.path)
+            self.staged.replace(_target(self.path, VIDEO_EXTS))
         finally:
             self.abort()
 
@@ -181,13 +210,17 @@ class ClipWriter:
 
 
 def write_clip(frames: Iterable[np.ndarray], path: str | Path, fps: float) -> int:
+    # The first frame can be expensive or come from a one-shot producer.
+    target = _clip_target(path, fps)
+    if target.suffix.lower() == ".mp4":
+        ffmpeg_exe()
     it = iter(frames)
     try:
         first = _rgb(next(it))
     except StopIteration as exc:
         raise ValueError("no frames to write") from exc
     h, w = first.shape[:2]
-    with ClipWriter(path, w, h, fps) as cw:
+    with ClipWriter(target, w, h, fps) as cw:
         cw.write(first)
         for f in it:
             cw.write(f)
