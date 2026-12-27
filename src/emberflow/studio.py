@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
+import io
 import json
+import math
 import tempfile
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import numpy as np
 from PIL import Image
 
 from emberflow import __version__
-from emberflow.media import write_clip
+from emberflow.media import clip_frame_count, save_image, write_clip
 from emberflow.presets import PRESETS, list_presets
-from emberflow.render import render_clip, simulate_frames
+from emberflow.render import _loop_overlap, render_clip, render_still
 
 MAX_BODY = 64 * 1024
+_DRAFT_FPS = 24
+_DRAFT_SCALE = 0.7
 _render_lock = threading.Lock()
 
 
@@ -37,11 +40,23 @@ def presets_payload() -> list[dict]:
     return out
 
 
+def _integer(req: dict, key: str, default: int, minimum: int, maximum: int | None = None) -> int:
+    """Accept decimal strings without truncating or rounding the user's selection."""
+    value = req.get(key, default)
+    if ((isinstance(value, str) and value.strip().isdecimal())
+            or (isinstance(value, float) and value.is_integer() and abs(value) < 2**53)):
+        value = int(value)
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+        bounds = f"at least {minimum}" if maximum is None else f"between {minimum} and {maximum}"
+        raise ValueError(f"{key} must be an integer {bounds}")
+    return value
+
+
 def _params(req: dict) -> tuple[str, int, dict]:
     preset = req.get("preset", "campfire-hearth")
     if preset not in PRESETS:
         raise ValueError(f"unknown preset: {preset}")
-    seed = int(req.get("seed", 3))
+    seed = _integer(req, "seed", 3, 0)
     ov = {}
     for k in ("buoyancy", "turbulence", "wind", "embers"):
         if req.get(k) is not None:
@@ -49,16 +64,38 @@ def _params(req: dict) -> tuple[str, int, dict]:
     return preset, seed, ov
 
 
-def preview_gif(req: dict) -> bytes:
+def _draft_params(req: dict) -> tuple[str, int, dict, int, int, int]:
     preset, seed, ov = _params(req)
-    w = max(64, min(int(req.get("width", 240)), 480))
-    h = max(64, min(int(req.get("height", 360)), 720))
-    n = max(6, min(int(req.get("frames", 36)), 90))
+    w = _integer(req, "width", 240, 64, 1920)
+    h = _integer(req, "height", 360, 64, 1920)
+    scale = min(1.0, 480 / w, 720 / h)
+    w, h = round(w * scale), round(h * scale)
+    if min(w, h) < 64:
+        raise ValueError("draft size must fit within 480x720 with at least 64 pixels per side")
+    n = _integer(req, "frames", 36, 6, 90)
+    return preset, seed, ov, w, h, n
+
+
+def preview_poster(req: dict) -> bytes:
+    """Show the first source frame of the rotated loop, before palette conversion."""
+    preset, seed, ov, w, h, n = _draft_params(req)
+    first = _loop_overlap(n, _DRAFT_FPS) + 1
     with _render_lock:
-        frames = list(render_clip(preset, w, h, seed, n, 24, ov, sim_scale=0.7, loop=True))
+        frame = render_still(
+            preset, w, h, seed, first, fps=_DRAFT_FPS, overrides=ov, sim_scale=_DRAFT_SCALE
+        )
+        data = io.BytesIO()
+        Image.fromarray(frame).save(data, format="PNG")
+        return data.getvalue()
+
+
+def preview_gif(req: dict) -> bytes:
+    preset, seed, ov, w, h, n = _draft_params(req)
+    with _render_lock:
+        frames = render_clip(preset, w, h, seed, n, _DRAFT_FPS, ov, sim_scale=_DRAFT_SCALE, loop=True)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "preview.gif"
-            write_clip(frames, path, 24)
+            write_clip(frames, path, _DRAFT_FPS)
             return path.read_bytes()
 
 
@@ -67,18 +104,26 @@ def export_bytes(req: dict) -> tuple[bytes, str, str]:
     fmt = str(req.get("format", "mp4")).lower()
     if fmt not in ("png", "gif", "mp4"):
         raise ValueError("format must be png, gif or mp4")
-    w = max(64, min(int(req.get("width", 540)), 1920))
-    h = max(64, min(int(req.get("height", 810)), 1920))
-    fps = max(1, min(int(req.get("fps", 30)), 60))
+    w = _integer(req, "width", 540, 64, 1920)
+    h = _integer(req, "height", 810, 64, 1920)
+    fps = _integer(req, "fps", 30, 1, 60)
     duration = float(req.get("duration", 3.0))
+    if not math.isfinite(duration) or not 0 < duration <= 12:
+        raise ValueError("duration must be positive and at most 12 seconds")
     with _render_lock, tempfile.TemporaryDirectory() as td:
         path = Path(td) / f"emberflow.{fmt}"
         if fmt == "png":
-            frame = list(simulate_frames(preset, w, h, seed, 30, fps=fps, overrides=ov))[-1]
-            Image.fromarray(np.asarray(frame), "RGB").save(path, "PNG")
+            index = req.get("frame", 30)
+            if type(index) is not int or not 1 <= index <= 720:
+                raise ValueError("PNG frame must be an integer between 1 and 720")
+            frame = render_still(preset, w, h, seed, index, fps=fps, overrides=ov)
+            save_image(frame, path)
             return path.read_bytes(), "image/png", f"emberflow-{preset}.png"
-        n = max(2, min(int(round(duration * fps)), fps * 12))
-        frames = render_clip(preset, w, h, seed, n, fps, ov, loop=bool(req.get("loop", fmt == "gif")))
+        loop = req.get("loop", fmt == "gif")
+        if type(loop) is not bool:
+            raise ValueError("loop must be a JSON boolean")
+        n = clip_frame_count(duration, fps)
+        frames = render_clip(preset, w, h, seed, n, fps, ov, loop=loop)
         write_clip(frames, path, fps)
         ctype = "image/gif" if fmt == "gif" else "video/mp4"
         return path.read_bytes(), ctype, f"emberflow-{preset}.{fmt}"
@@ -102,9 +147,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if n > MAX_BODY:
+        if not 0 <= n <= MAX_BODY:
             raise ValueError("request too large")
-        return json.loads(self.rfile.read(n) or b"{}")
+        data = json.loads(self.rfile.read(n) or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
@@ -118,14 +166,24 @@ class Handler(BaseHTTPRequestHandler):
         try:
             req = self._json_body()
             if self.path == "/api/preview":
-                self._send(200, preview_gif(req), "image/gif")
+                poster = req.get("poster", False)
+                if type(poster) is not bool:
+                    raise ValueError("poster must be a JSON boolean")
+                if poster:
+                    result = (200, preview_poster(req), "image/png")
+                else:
+                    result = (200, preview_gif(req), "image/gif")
             elif self.path == "/api/export":
                 body, ctype, name = export_bytes(req)
-                self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
+                result = (200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
             else:
-                self._send(404, b"not found", "text/plain")
-        except (ValueError, KeyError, TypeError, RuntimeError, json.JSONDecodeError) as exc:
-            self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json")
+                result = (404, b"not found", "text/plain")
+        except (ValueError, KeyError, TypeError, RuntimeError, OverflowError) as exc:
+            result = (400, json.dumps({"error": str(exc)}).encode(), "application/json")
+        except OSError:
+            message = "Could not prepare the render. Check temporary disk space and write access."
+            result = (500, json.dumps({"error": message}).encode(), "application/json")
+        self._send(*result)
 
 
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
@@ -158,8 +216,8 @@ INDEX_HTML = r'''<!doctype html>
   header span { color: var(--muted); }
   main { display:grid; grid-template-columns: 320px 1fr; gap:22px; padding: 12px 28px 32px; }
   .card { background: var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px; }
-  label { display:block; color: var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; margin: 14px 0 6px; }
-  select, input[type=number] { width:100%; background:#0e0b0a; color:var(--ink); border:1px solid var(--line);
+  label, #preset-title { display:block; color: var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; margin: 14px 0 6px; }
+  select, input[type=number], #seed { width:100%; background:#0e0b0a; color:var(--ink); border:1px solid var(--line);
          border-radius:10px; padding:9px 10px; }
   input[type=range] { width:100%; accent-color: var(--accent); }
   .presets { display:grid; gap:8px; }
@@ -168,32 +226,44 @@ INDEX_HTML = r'''<!doctype html>
   .preset small { display:block; color:var(--muted); margin-top:2px; }
   .preset.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
   .stage { display:flex; flex-direction:column; align-items:center; gap:14px; }
-  .stage img { max-height: 72vh; border-radius: 14px; border:1px solid var(--line); background:#000; min-width:240px; min-height:200px; }
+  .stage img { max-width: 100%; max-height: 72vh; border-radius: 14px; border:1px solid var(--line); background:#000; min-width:240px; min-height:200px; }
   .actions { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
   button.act { background: var(--accent); color:#1a0e06; border:0; border-radius:999px; padding:10px 16px;
                font-weight:650; cursor:pointer; }
   button.ghost { background: transparent; color: var(--ink); border:1px solid var(--line); }
   #status { color: var(--muted); min-height: 1.2em; }
   @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+
+:root { color-scheme: dark; }
+input:focus-visible, select:focus-visible, textarea:focus-visible,
+button:focus-visible, a:focus-visible {
+  outline: 3px solid #88dbff;
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+}
 </style>
 </head>
 <body>
 <header><h1>emberflow</h1><span>studio · fire &amp; smoke fluid simulator</span></header>
 <main>
   <section class="card">
-    <label>Preset</label>
-    <div class="presets" id="presets"></div>
-    <label>Seed</label>
-    <input type="number" id="seed" value="3">
-    <label>Buoyancy <span id="bv"></span></label>
+    <div id="preset-title">Preset</div>
+    <div class="presets" id="presets" role="group" aria-labelledby="preset-title"></div>
+    <label for="seed">Seed</label>
+    <input type="text" id="seed" required inputmode="numeric" pattern="[0-9]+" value="3">
+    <label for="buoyancy">Buoyancy <span id="bv"></span></label>
     <input type="range" id="buoyancy" min="0" max="2" step="0.01">
-    <label>Turbulence <span id="tv"></span></label>
+    <label for="turbulence">Turbulence <span id="tv"></span></label>
     <input type="range" id="turbulence" min="0" max="1.5" step="0.01">
-    <label>Wind <span id="wv"></span></label>
+    <label for="wind">Wind <span id="wv"></span></label>
     <input type="range" id="wind" min="-4" max="4" step="0.05">
-    <label>Embers <span id="ev"></span></label>
+    <label for="embers">Embers <span id="ev"></span></label>
     <input type="range" id="embers" min="0" max="12" step="0.1">
-    <label>Export size</label>
+    <label for="pngFrame">PNG source frame (1–720)</label>
+    <input type="number" id="pngFrame" required value="30" min="1" max="720" step="1">
+    <label for="size">Export size</label>
     <select id="size">
       <option value="360x540">360 × 540</option>
       <option value="540x810" selected>540 × 810</option>
@@ -203,9 +273,10 @@ INDEX_HTML = r'''<!doctype html>
   </section>
   <section class="card stage">
     <img id="view" alt="preview">
-    <div id="status">Pick a preset to render a looping preview.</div>
+    <div id="status" role="status">Pick a preset for a still preview.</div>
     <div class="actions">
-      <button class="act" id="preview">Render preview</button>
+      <button class="act" id="preview">Draft loop</button>
+      <button class="act ghost" id="stillPreview">Preview exact PNG</button>
       <button class="act ghost" data-fmt="png">Export PNG</button>
       <button class="act ghost" data-fmt="gif">Export GIF</button>
       <button class="act ghost" data-fmt="mp4">Export MP4</button>
@@ -213,15 +284,16 @@ INDEX_HTML = r'''<!doctype html>
   </section>
 </main>
 <script>
-let presets = [], current = "campfire-hearth", busy = false;
+let presets = [], current = "campfire-hearth", busy = false, queued = null;
+const posters = new Map();
 const el = (id) => document.getElementById(id);
 function vals() {
   const [w, h] = el("size").value.split("x").map(Number);
   return {
-    preset: current, seed: Number(el("seed").value),
+    preset: current, seed: el("seed").value,
     buoyancy: Number(el("buoyancy").value), turbulence: Number(el("turbulence").value),
     wind: Number(el("wind").value), embers: Number(el("embers").value),
-    width: w, height: h, duration: 3, fps: 30
+    width: w, height: h, duration: 3, fps: 30, frame: Number(el("pngFrame").value)
   };
 }
 function syncLabels() {
@@ -231,6 +303,7 @@ function syncLabels() {
   el("ev").textContent = Number(el("embers").value).toFixed(1);
 }
 function selectPreset(slug) {
+  settingsChanged();
   current = slug;
   const p = presets.find(x => x.slug === slug);
   el("buoyancy").value = p.buoyancy;
@@ -239,32 +312,98 @@ function selectPreset(slug) {
   el("embers").value = p.embers;
   syncLabels();
   document.querySelectorAll(".preset").forEach(b => b.classList.toggle("active", b.dataset.slug === slug));
-  preview();
+  preview("poster");
 }
-async function preview() {
-  if (busy) return;
+async function preview(kind = "loop") {
+  if (exporting || !el("seed").reportValidity()) return;
+  if (busy) { queued = kind; return; }
   busy = true;
+  const version = ++previewVersion;
   el("status").textContent = "Simulating…";
   try {
-    const body = vals(); body.width = 240; body.height = 360;
-    const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-    if (!res.ok) { el("status").textContent = "Preview failed"; return; }
-    const blob = await res.blob();
+    const body = vals();
+    body.width = Math.round(360 * body.width / body.height); body.height = 360;
+    if (kind === "poster") body.poster = true;
+    const key = JSON.stringify(body);
+    let blob = posters.get(key);
+    if (!blob) {
+      const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:key});
+      if (!res.ok) throw new Error((await res.json()).error || "Preview failed");
+      blob = await res.blob();
+    }
+    if (queued || exporting || version !== previewVersion) return;
+    if (kind === "poster") {
+      // Bound the tab's cache by the number of presets.
+      posters.delete(key);
+      posters.set(key, blob);
+      if (posters.size > presets.length) posters.delete(posters.keys().next().value);
+    }
+    const prior = el("view").src;
     el("view").src = URL.createObjectURL(blob);
-    el("status").textContent = current + " · looping preview";
-  } finally { busy = false; }
+    if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
+    el("status").textContent = current + (kind === "poster"
+      ? " · draft still · select Draft loop to animate"
+      : " · draft loop · 24 fps · 1.5 s");
+  } catch (error) {
+    if (version === previewVersion) el("status").textContent = "Preview failed. " + error.message;
+  } finally {
+    busy = false;
+    if (queued) { const next = queued; queued = null; preview(next); }
+  }
 }
-async function exportFmt(fmt) {
-  el("status").textContent = "Exporting " + fmt.toUpperCase() + "…";
-  const body = vals(); body.format = fmt;
-  const res = await fetch("/api/export", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-  if (!res.ok) { el("status").textContent = "Export failed"; return; }
-  const blob = await res.blob();
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "emberflow-" + current + "." + fmt;
-  a.click();
-  el("status").textContent = "Saved " + a.download;
+let exporting = false, lastPNG = null, previewVersion = 0;
+function settingsChanged() {
+  // A pending request and a cached PNG both belong to the previous controls.
+  previewVersion++;
+  queued = null;
+  lastPNG = null;
+  const view = el("view");
+  if (view.src.startsWith("blob:")) {
+    URL.revokeObjectURL(view.src);
+    view.removeAttribute("src");
+  }
+  el("status").textContent = "Settings changed. Render a new preview.";
+}
+async function exportFmt(fmt, show = false) {
+  if (exporting || !el("seed").reportValidity()) return;
+  const body = vals();
+  body.format = fmt;
+  if (fmt === "png" && !el("pngFrame").reportValidity()) return;
+  exporting = true;
+  previewVersion++;
+  queued = null;
+  const controls = document.querySelectorAll("button, input, select");
+  controls.forEach(node => node.disabled = true);
+  const key = JSON.stringify(body);
+  el("status").textContent = "Rendering " + fmt.toUpperCase() + "…";
+  try {
+    let blob = fmt === "png" && lastPNG?.key === key ? lastPNG.blob : null;
+    if (!blob) {
+      const res = await fetch("/api/export", {method:"POST", headers:{"Content-Type":"application/json"}, body:key});
+      if (!res.ok) throw new Error((await res.json()).error || "Render failed");
+      blob = await res.blob();
+      if (fmt === "png") lastPNG = {key, blob};
+    }
+    if (fmt === "png") {
+      const prior = el("view").src;
+      el("view").src = URL.createObjectURL(blob);
+      if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
+      el("status").textContent = "Source frame " + body.frame + " · " + body.width + " × " + body.height;
+      if (show) return;
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "emberflow-" + body.preset + "." + fmt;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    el("status").textContent = "Saved " + a.download +
+      (fmt === "png" ? " · source frame " + body.frame : " · " + body.fps + " fps · " + body.duration + " s");
+  } catch (error) {
+    el("status").textContent = "Export failed. " + error.message;
+  } finally {
+    exporting = false;
+    controls.forEach(node => node.disabled = false);
+  }
 }
 async function boot() {
   presets = await (await fetch("/api/presets")).json();
@@ -278,13 +417,18 @@ async function boot() {
     b.onclick = () => selectPreset(p.slug);
     box.append(b);
   });
-  ["buoyancy","turbulence","wind","embers"].forEach(id => el(id).oninput = syncLabels);
-  el("preview").onclick = preview;
+  ["buoyancy","turbulence","wind","embers"].forEach(id => {
+    el(id).oninput = () => { syncLabels(); settingsChanged(); };
+  });
+  ["seed","pngFrame"].forEach(id => el(id).oninput = settingsChanged);
+  el("size").onchange = () => { settingsChanged(); preview("poster"); };
+  el("preview").onclick = () => preview("loop");
+  el("stillPreview").onclick = () => exportFmt("png", true);
   document.querySelectorAll("[data-fmt]").forEach(b => b.onclick = () => exportFmt(b.dataset.fmt));
   selectPreset(current);
 }
 boot();
-<\/script>
+</script>
 </body>
 </html>
 '''

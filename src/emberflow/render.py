@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import tempfile
 from dataclasses import replace
+from itertools import islice
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -319,7 +322,7 @@ class Renderer:
         self.bg = background(preset, self.w, self.h, seed)
         self.back_c, self.back_m = draw_props_back(preset, self.w, self.h, seed)
         self.front_c, self.front_m = draw_props_front(preset, self.w, self.h, seed)
-        self.rng = np.random.default_rng(seed + 99)
+        self.rng = np.random.Generator(np.random.PCG64(seed + 99))
         x, y = _grid(self.w, self.h)
         self.x, self.y = x, y
 
@@ -390,8 +393,18 @@ class Renderer:
 
 def simulate_frames(preset: str | Preset, width: int = 360, height: int = 540, seed: int = 0,
                     frames: int = 1, fps: int = 30, overrides: dict | None = None,
-                    sim_scale: float = 1.0):
-    """Yield rendered RGB uint8 frames."""
+                    sim_scale: float = 1.0, *, start: int = 0):
+    """Yield RGB uint8 images from zero-based start to frames (exclusive)."""
+    if isinstance(preset, str) and preset not in PRESETS:
+        raise ValueError(f"unknown preset {preset!r}")
+    if not isinstance(frames, int) or frames < 1:
+        raise ValueError("frames must be a positive integer")
+    if type(start) is not int or not 0 <= start < frames:
+        raise ValueError("start must be a zero-based frame index")
+    if not all(isinstance(x, int) and x >= 2 for x in (width, height)):
+        raise ValueError("width and height must be at least two whole pixels")
+    if not math.isfinite(fps) or fps <= 0 or not math.isfinite(sim_scale) or sim_scale <= 0:
+        raise ValueError("fps and sim_scale must be positive and finite")
     p = PRESETS[preset] if isinstance(preset, str) else preset
     if overrides:
         p = apply_overrides(p, overrides)
@@ -400,10 +413,14 @@ def simulate_frames(preset: str | Preset, width: int = 360, height: int = 540, s
     sim = FluidSim(sw, sh, p.sim, seed=seed, fps=fps)
     sparks = EmberField(sim, p.embers, seed, 1.0)
     ren = Renderer(p, width, height, seed)
-    for _ in range(p.warmup):
+    for _ in range(p.warmup + start):
         sim.step()
         sparks.step()
-    for _ in range(frames):
+    # to_srgb8 consumes two float32 arrays per frame, exactly one PCG64
+    # output per pixel even at odd dimensions. Skip only raster work.
+    if start:
+        ren.rng.bit_generator.advance(start * width * height)
+    for _ in range(start, frames):
         sim.step()
         sparks.step()
         sp = sparks.draw(width, height) if p.embers.rate > 0 else None
@@ -412,6 +429,12 @@ def simulate_frames(preset: str | Preset, width: int = 360, height: int = 540, s
 
 def apply_overrides(p: Preset, ov: dict) -> Preset:
     sim_keys = {"buoyancy", "turbulence", "wind", "vorticity", "cooling"}
+    unknown = set(ov) - sim_keys - {"embers", "bloom", "exposure", "smoke_opacity"}
+    if unknown:
+        raise ValueError(f"unknown override(s): {', '.join(sorted(unknown))}")
+    for key, value in ov.items():
+        if value is not None and not math.isfinite(float(value)):
+            raise ValueError(f"{key} must be finite")
     sp = {k: float(v) for k, v in ov.items() if k in sim_keys and v is not None}
     sim = replace(p.sim, **sp) if sp else p.sim
     emb = p.embers
@@ -424,21 +447,47 @@ def apply_overrides(p: Preset, ov: dict) -> Preset:
     return replace(p, **kw)
 
 
+_OVERLAP_BYTES = 32 * 1024 * 1024
+
+
+def _loop_overlap(frames: int, fps: int, loop_frames: int | None = None) -> int:
+    """Number of opening source frames moved into the final crossfade."""
+    k = loop_frames if loop_frames is not None else max(2, min(frames // 3, int(fps * 0.6)))
+    if not isinstance(k, int) or k < 1:
+        raise ValueError("loop_frames must be a positive integer")
+    return min(k, frames - 1)
+
+
 def render_clip(preset, width: int = 360, height: int = 540, seed: int = 0,
                 frames: int = 90, fps: int = 30, overrides: dict | None = None,
                 sim_scale: float = 1.0, loop: bool = False, loop_frames: int | None = None):
     """Yield clip frames; with loop the tail is crossfaded into the head for a seamless loop."""
-    if not loop:
+    if not loop or frames == 1:
         yield from simulate_frames(preset, width, height, seed, frames, fps, overrides, sim_scale)
         return
-    k = loop_frames if loop_frames is not None else max(2, min(frames // 3, int(fps * 0.6)))
-    k = max(1, min(k, frames - 1))
-    buf = list(simulate_frames(preset, width, height, seed, frames + k, fps, overrides, sim_scale))
-    for i in range(frames):
-        if i < k:
+    if not isinstance(frames, int) or frames < 1:
+        raise ValueError("frames must be a positive integer")
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("fps must be positive and finite")
+    k = _loop_overlap(frames, fps, loop_frames)
+    # Rotate the cycle by k frames. Large overlaps spill to one temporary
+    # file so full-resolution loops use at most one head frame at a time.
+    source = simulate_frames(preset, width, height, seed, frames + k, fps, overrides, sim_scale)
+    with tempfile.SpooledTemporaryFile(max_size=_OVERLAP_BYTES) as head:
+        for frame in islice(source, k):
+            head.write(memoryview(np.ascontiguousarray(frame)))
+        head.seek(0)
+        yield from islice(source, frames - k)
+        for i, end in enumerate(source):
+            start = np.frombuffer(head.read(end.nbytes), np.uint8).reshape(end.shape)
             a = (i + 0.5) / k
             a = a * a * (3 - 2 * a)
-            mixed = buf[frames + i].astype(np.float32) * (1 - a) + buf[i].astype(np.float32) * a
+            mixed = end.astype(np.float32) * (1 - a) + start.astype(np.float32) * a
             yield np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
-        else:
-            yield buf[i]
+
+
+def render_still(preset, width=360, height=540, seed=0, frame=1, **kwargs) -> np.ndarray:
+    """Render one 1-based frame while advancing earlier simulation steps without drawing them."""
+    if not isinstance(frame, int) or frame < 1:
+        raise ValueError("frame must be a positive integer")
+    return next(simulate_frames(preset, width, height, seed, frame, start=frame - 1, **kwargs))
