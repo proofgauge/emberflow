@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import tempfile
@@ -10,12 +11,16 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from PIL import Image
+
 from emberflow import __version__
 from emberflow.media import clip_frame_count, save_image, write_clip
 from emberflow.presets import PRESETS, list_presets
-from emberflow.render import render_clip, render_still
+from emberflow.render import _loop_overlap, render_clip, render_still
 
 MAX_BODY = 64 * 1024
+_DRAFT_FPS = 24
+_DRAFT_SCALE = 0.7
 _render_lock = threading.Lock()
 
 
@@ -59,7 +64,7 @@ def _params(req: dict) -> tuple[str, int, dict]:
     return preset, seed, ov
 
 
-def preview_gif(req: dict) -> bytes:
+def _draft_params(req: dict) -> tuple[str, int, dict, int, int, int]:
     preset, seed, ov = _params(req)
     w = _integer(req, "width", 240, 64, 1920)
     h = _integer(req, "height", 360, 64, 1920)
@@ -68,11 +73,29 @@ def preview_gif(req: dict) -> bytes:
     if min(w, h) < 64:
         raise ValueError("draft size must fit within 480x720 with at least 64 pixels per side")
     n = _integer(req, "frames", 36, 6, 90)
+    return preset, seed, ov, w, h, n
+
+
+def preview_poster(req: dict) -> bytes:
+    """Show the first source frame of the rotated loop, before palette conversion."""
+    preset, seed, ov, w, h, n = _draft_params(req)
+    first = _loop_overlap(n, _DRAFT_FPS) + 1
     with _render_lock:
-        frames = render_clip(preset, w, h, seed, n, 24, ov, sim_scale=0.7, loop=True)
+        frame = render_still(
+            preset, w, h, seed, first, fps=_DRAFT_FPS, overrides=ov, sim_scale=_DRAFT_SCALE
+        )
+        data = io.BytesIO()
+        Image.fromarray(frame).save(data, format="PNG")
+        return data.getvalue()
+
+
+def preview_gif(req: dict) -> bytes:
+    preset, seed, ov, w, h, n = _draft_params(req)
+    with _render_lock:
+        frames = render_clip(preset, w, h, seed, n, _DRAFT_FPS, ov, sim_scale=_DRAFT_SCALE, loop=True)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "preview.gif"
-            write_clip(frames, path, 24)
+            write_clip(frames, path, _DRAFT_FPS)
             return path.read_bytes()
 
 
@@ -143,7 +166,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             req = self._json_body()
             if self.path == "/api/preview":
-                result = (200, preview_gif(req), "image/gif")
+                poster = req.get("poster", False)
+                if type(poster) is not bool:
+                    raise ValueError("poster must be a JSON boolean")
+                if poster:
+                    result = (200, preview_poster(req), "image/png")
+                else:
+                    result = (200, preview_gif(req), "image/gif")
             elif self.path == "/api/export":
                 body, ctype, name = export_bytes(req)
                 result = (200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
@@ -244,7 +273,7 @@ button:focus-visible, a:focus-visible {
   </section>
   <section class="card stage">
     <img id="view" alt="preview">
-    <div id="status" role="status">Pick a preset to render a looping preview.</div>
+    <div id="status" role="status">Pick a preset for a still preview.</div>
     <div class="actions">
       <button class="act" id="preview">Draft loop</button>
       <button class="act ghost" id="stillPreview">Preview exact PNG</button>
@@ -255,7 +284,8 @@ button:focus-visible, a:focus-visible {
   </section>
 </main>
 <script>
-let presets = [], current = "campfire-hearth", busy = false, queued = false;
+let presets = [], current = "campfire-hearth", busy = false, queued = null;
+const posters = new Map();
 const el = (id) => document.getElementById(id);
 function vals() {
   const [w, h] = el("size").value.split("x").map(Number);
@@ -282,37 +312,50 @@ function selectPreset(slug) {
   el("embers").value = p.embers;
   syncLabels();
   document.querySelectorAll(".preset").forEach(b => b.classList.toggle("active", b.dataset.slug === slug));
-  preview();
+  preview("poster");
 }
-async function preview() {
+async function preview(kind = "loop") {
   if (exporting || !el("seed").reportValidity()) return;
-  if (busy) { queued = true; return; }
+  if (busy) { queued = kind; return; }
   busy = true;
   const version = ++previewVersion;
   el("status").textContent = "Simulating…";
   try {
     const body = vals();
     body.width = Math.round(360 * body.width / body.height); body.height = 360;
-    const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-    if (!res.ok) throw new Error((await res.json()).error || "Preview failed");
-    const blob = await res.blob();
+    if (kind === "poster") body.poster = true;
+    const key = JSON.stringify(body);
+    let blob = posters.get(key);
+    if (!blob) {
+      const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body:key});
+      if (!res.ok) throw new Error((await res.json()).error || "Preview failed");
+      blob = await res.blob();
+    }
     if (queued || exporting || version !== previewVersion) return;
+    if (kind === "poster") {
+      // Bound the tab's cache by the number of presets.
+      posters.delete(key);
+      posters.set(key, blob);
+      if (posters.size > presets.length) posters.delete(posters.keys().next().value);
+    }
     const prior = el("view").src;
     el("view").src = URL.createObjectURL(blob);
     if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
-    el("status").textContent = current + " · draft loop · 24 fps · 1.5 s";
+    el("status").textContent = current + (kind === "poster"
+      ? " · draft still · select Draft loop to animate"
+      : " · draft loop · 24 fps · 1.5 s");
   } catch (error) {
     if (version === previewVersion) el("status").textContent = "Preview failed. " + error.message;
   } finally {
     busy = false;
-    if (queued) { queued = false; preview(); }
+    if (queued) { const next = queued; queued = null; preview(next); }
   }
 }
 let exporting = false, lastPNG = null, previewVersion = 0;
 function settingsChanged() {
   // A pending request and a cached PNG both belong to the previous controls.
   previewVersion++;
-  queued = false;
+  queued = null;
   lastPNG = null;
   const view = el("view");
   if (view.src.startsWith("blob:")) {
@@ -328,7 +371,7 @@ async function exportFmt(fmt, show = false) {
   if (fmt === "png" && !el("pngFrame").reportValidity()) return;
   exporting = true;
   previewVersion++;
-  queued = false;
+  queued = null;
   const controls = document.querySelectorAll("button, input, select");
   controls.forEach(node => node.disabled = true);
   const key = JSON.stringify(body);
@@ -378,8 +421,8 @@ async function boot() {
     el(id).oninput = () => { syncLabels(); settingsChanged(); };
   });
   ["seed","pngFrame"].forEach(id => el(id).oninput = settingsChanged);
-  el("size").onchange = () => { settingsChanged(); preview(); };
-  el("preview").onclick = preview;
+  el("size").onchange = () => { settingsChanged(); preview("poster"); };
+  el("preview").onclick = () => preview("loop");
   el("stillPreview").onclick = () => exportFmt("png", true);
   document.querySelectorAll("[data-fmt]").forEach(b => b.onclick = () => exportFmt(b.dataset.fmt));
   selectPreset(current);

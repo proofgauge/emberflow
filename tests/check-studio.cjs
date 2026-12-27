@@ -17,8 +17,18 @@ async function main() {
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", route =>
       new URL(route.request().url()).origin === root.origin ? route.continue() : route.abort());
+    const draft = page.waitForResponse(res =>
+      new URL(res.url()).pathname === "/api/preview" && res.request().method() === "POST");
     await page.goto(root.href, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => [...document.images].some(i => i.complete && i.naturalWidth > 0));
+    const first = await draft;
+    assert.equal(first.status(), 200);
+    assert.equal(first.request().postDataJSON().poster, true);
+    assert.match(first.headers()["content-type"], /^image\/png/);
+    await page.waitForFunction(() => {
+      const img = document.getElementById("view");
+      return img.complete && img.naturalWidth === 240 && img.naturalHeight === 360;
+    });
+    assert.match(await page.locator("#status").textContent(), /draft still/);
     for (const width of [1280, 900, 800, 768, 420, 390, 360, 320]) {
       await page.setViewportSize({ width, height: 760 });
       await page.waitForFunction(w => innerWidth === w, width);

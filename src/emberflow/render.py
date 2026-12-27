@@ -450,6 +450,14 @@ def apply_overrides(p: Preset, ov: dict) -> Preset:
 _OVERLAP_BYTES = 32 * 1024 * 1024
 
 
+def _loop_overlap(frames: int, fps: int, loop_frames: int | None = None) -> int:
+    """Number of opening source frames moved into the final crossfade."""
+    k = loop_frames if loop_frames is not None else max(2, min(frames // 3, int(fps * 0.6)))
+    if not isinstance(k, int) or k < 1:
+        raise ValueError("loop_frames must be a positive integer")
+    return min(k, frames - 1)
+
+
 def render_clip(preset, width: int = 360, height: int = 540, seed: int = 0,
                 frames: int = 90, fps: int = 30, overrides: dict | None = None,
                 sim_scale: float = 1.0, loop: bool = False, loop_frames: int | None = None):
@@ -461,10 +469,7 @@ def render_clip(preset, width: int = 360, height: int = 540, seed: int = 0,
         raise ValueError("frames must be a positive integer")
     if not math.isfinite(fps) or fps <= 0:
         raise ValueError("fps must be positive and finite")
-    k = loop_frames if loop_frames is not None else max(2, min(frames // 3, int(fps * 0.6)))
-    if not isinstance(k, int) or k < 1:
-        raise ValueError("loop_frames must be a positive integer")
-    k = min(k, frames - 1)
+    k = _loop_overlap(frames, fps, loop_frames)
     # Rotate the cycle by k frames. Large overlaps spill to one temporary
     # file so full-resolution loops use at most one head frame at a time.
     source = simulate_frames(preset, width, height, seed, frames + k, fps, overrides, sim_scale)

@@ -151,6 +151,15 @@ reuses the same bytes until a setting changes and displays the saved
 image. Editing the seed, frame or other controls clears the old preview.
 A delayed response for the previous settings cannot bring it back.
 
+Opening Studio, selecting a preset or changing the size shows a **draft
+still**. It uses the same simulation, warm-up and resolution as the draft
+loop. Its first visible frame is source frame 13 because the loop moves
+the first 12 frames into the closing blend. Studio draws just that one
+frame and sends a PNG, so colours can vary slightly from the GIF palette.
+The tab retains up to six recent draft stills for matching settings.
+For local API clients, `POST /api/preview` still returns the GIF by
+default. Add the JSON field `"poster": true` to request the still.
+
 **Draft loop** shows 36 frames at 24 fps for 1.5 seconds. Its lower
 resolution and crossfade make it useful for a quick look. The Studio
 buttons export three seconds at 30 fps. GIF export blends the ends, and
